@@ -536,7 +536,7 @@ namespace GHelper
             checkFanLink.Padding = new Padding(10, 0, 0, 0);
             checkFanLink.Size = new Size(130, 50);
             checkFanLink.TabIndex = 23;
-            checkFanLink.Text = "双扇联动";
+            checkFanLink.Text = "双扇缓控";
             checkFanLink.UseVisualStyleBackColor = true;
             // 
             // panelPerformance

@@ -866,7 +866,7 @@ namespace GHelper
             {
                 case AsusFan.CPU:
                     title = Properties.Strings.FanProfileCPU + scale;
-                    if (FanLinkControl.Enabled) title += " — 双扇同步中，已锁定";
+                    if (FanLinkControl.Enabled) title += " — 双扇缓控中，已锁定";
                     break;
                 case AsusFan.GPU:
                     title = Properties.Strings.FanProfileGPU + scale;
@@ -1025,7 +1025,7 @@ namespace GHelper
             {
                 string scaleCpu = TempHelper.IsFahrenheit ? ", RPM/°F" : ", RPM/°C";
                 chartCPU.Titles[0].Text = Properties.Strings.FanProfileCPU + scaleCpu
-                    + (linked ? " — 双扇同步中，已锁定" : "");
+                    + (linked ? " — 双扇缓控中，已锁定" : "");
             }
             if (chartGPU.Titles.Count > 0)
             {
