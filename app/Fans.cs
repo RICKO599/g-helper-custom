@@ -942,28 +942,23 @@ namespace GHelper
                 Margin = new Padding(0)
             };
 
-            var table = new TableLayoutPanel
+            var table = new FlowLayoutPanel
             {
                 Name = "tableFanLinkRamp",
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 6,
-                RowCount = 1,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
                 Margin = new Padding(0),
                 Padding = new Padding(0)
             };
-
-            for (int i = 0; i < 6; i++)
-                table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             Label MakeLabel(string text, int leftMargin) => new Label
             {
                 Text = text,
                 AutoSize = true,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(leftMargin, 4, 4, 4)
+                Margin = new Padding(leftMargin, 5, 2, 4)
             };
 
             RNumericUpDown MakeNum(string name, int min, int max, int inc, int val, int width) => new RNumericUpDown
@@ -974,14 +969,13 @@ namespace GHelper
                 Increment = inc,
                 Value = Math.Clamp(val, min, max),
                 Width = width,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(2, 2, 8, 2),
+                Margin = new Padding(2, 2, 6, 2),
                 TextAlign = HorizontalAlignment.Center
             };
 
-            numFanLinkStep = MakeNum("numFanLinkStep", 50, 500, 50, FanLinkControl.StepRpm, 64);
-            numFanLinkHoldUp = MakeNum("numFanLinkHoldUp", 1, 30, 1, FanLinkControl.HoldUpSeconds, 54);
-            numFanLinkHoldDown = MakeNum("numFanLinkHoldDown", 1, 30, 1, FanLinkControl.HoldDownSeconds, 54);
+            numFanLinkStep = MakeNum("numFanLinkStep", 50, 500, 50, FanLinkControl.StepRpm, 58);
+            numFanLinkHoldUp = MakeNum("numFanLinkHoldUp", 1, 30, 1, FanLinkControl.HoldUpSeconds, 46);
+            numFanLinkHoldDown = MakeNum("numFanLinkHoldDown", 1, 30, 1, FanLinkControl.HoldDownSeconds, 46);
 
             numFanLinkStep.ValueChanged += (_, _) =>
             {
@@ -999,12 +993,12 @@ namespace GHelper
                 Logger.WriteLine($"FanLinkRamp: holdDown={FanLinkControl.HoldDownSeconds}s");
             };
 
-            table.Controls.Add(MakeLabel("同步慢斜率  步长(RPM):", 4), 0, 0);
-            table.Controls.Add(numFanLinkStep, 1, 0);
-            table.Controls.Add(MakeLabel("升速停留(秒):", 8), 2, 0);
-            table.Controls.Add(numFanLinkHoldUp, 3, 0);
-            table.Controls.Add(MakeLabel("降速停留(秒):", 8), 4, 0);
-            table.Controls.Add(numFanLinkHoldDown, 5, 0);
+            table.Controls.Add(MakeLabel("步长(RPM):", 2));
+            table.Controls.Add(numFanLinkStep);
+            table.Controls.Add(MakeLabel("升速(秒):", 6));
+            table.Controls.Add(numFanLinkHoldUp);
+            table.Controls.Add(MakeLabel("降速(秒):", 6));
+            table.Controls.Add(numFanLinkHoldDown);
 
             panelFanLinkRamp.Controls.Add(table);
             panelFans.Controls.Add(panelFanLinkRamp);
