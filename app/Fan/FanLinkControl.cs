@@ -1,44 +1,81 @@
 namespace GHelper.Fan
 {
-    // Makes the GPU fan track the CPU fan speed (same speed, same moment).
+    // Drives BOTH CPU and GPU fans toward a single synchronized target RPM with a low,
+    // step-and-hold ramp slope (e.g., ±100 RPM then hold N seconds before the next step).
     //
-    // The EC runs each fan as its own closed loop on its own sensor and ignores the
-    // fan-range endpoint (0x00110023) on this model, so the only channel that works is
-    // the GPU fan curve itself: we rewrite it as a flat table where every output point
-    // equals one duty value, so whatever the GPU sensor reads the EC lands on that duty.
-    //
-    // Two fans do NOT share a duty->RPM curve: measured on this unit, duty 25% gives the
-    // CPU fan ~2400 RPM but the GPU fan ~3300 RPM, and the GPU has a ~1900 RPM floor as
-    // soon as duty > 0 (duty 0 stops it). Converting the CPU duty directly therefore
-    // always overshoots. Instead we keep a learned duty->RPM table for the GPU fan
-    // (seeded from measurements, refined at runtime) and invert it: pick the duty whose
-    // observed GPU RPM is closest to the target CPU RPM.
-    //
-    // The inverse is memoryless (duty is a pure function of the target speed), so unlike
-    // an integrating closed loop it cannot wind up or diverge when the EC ramps slowly.
+    // Mental model:
+    // - The user's CPU fan curve defines the steady-state target RPM for the current CPU
+    //   temperature, NOT an instantaneous command.
+    // - A single shared ramp state (`currentTargetRpm`) steps toward that steady-state
+    //   target by `StepRpm` and holds for `HoldUpSeconds` / `HoldDownSeconds`.
+    // - CPU and GPU fans have different physical duty% -> RPM curves, so each fan keeps
+    //   its own learned monotonic duty->RPM lookup table and converts the SAME
+    //   `currentTargetRpm` into its own duty in the same tick.
+    // - Below 90C, both fans strictly obey the slow slope via flat EC curves; at 90C/100C,
+    //   the written EC curves include a hardware safety ramp (80% / 100%) so neither fan
+    //   can overheat even if G-Helper exits unexpectedly.
     public static class FanLinkControl
     {
-        const int INTERVAL = 3000;   // sampling period
-        const int TOLERANCE = 1;     // ±100 RPM counts as "in sync"
+        const int TICK_MS = 1000;          // 1 s tick for exact hold-second timing
+        const int MIN_SPIN_RPM = 1900;     // Hardware minimum spin floor when duty > 0
+        const int SETTLE_TICKS = 5;        // Wait >=5 s after duty write before learning/trimming
+        const int TRIM_DEADBAND_RPM = 200; // Only apply calibration trim if off by >=200 RPM
 
         static readonly byte[] temps = { 30, 40, 50, 60, 70, 80, 90, 100 };
 
         static System.Timers.Timer? timer;
         static readonly object gate = new object();
-        static int lastPct = -1;          // duty currently written to the EC
-        static int holdTicks;             // ticks since lastPct was written
-        static double filteredFan = -1;   // low-passed CPU fan reading
-        static readonly double[] learned = BuildDefaultTable();   // duty% -> GPU RPM/100
+
+        static double cpuTempFiltered = -1;
+        static double currentTargetRpm = -1;
+        static DateTime lastStepUtc = DateTime.MinValue;
+
+        static int cpuLastDuty = -1;
+        static int gpuLastDuty = -1;
+        static int cpuHoldTicks;
+        static int gpuHoldTicks;
+
+        // Per-fan learned duty% (0..100) -> RPM tables (monotonic)
+        static readonly double[] cpuLearned = BuildCpuDefaultTable();
+        static readonly double[] gpuLearned = BuildGpuDefaultTable();
 
         public static bool Enabled => AppConfig.Is("fan_link_gpu");
 
-        // Measured on GA401QM (RPM/100), see CHANGELOG/README.
-        // duty 0 stops the GPU fan; 1%-3% already spins it at ~1900-2100 RPM.
-        static double[] BuildDefaultTable()
+        public static int StepRpm
         {
-            int[] ad = { 0, 1, 4, 7, 10, 14, 18, 21, 25, 29, 33, 37, 41, 45, 47, 60, 100 };
-            double[] ar = { 0, 19, 21, 23.5, 24.5, 27, 28.5, 30, 32.8, 35, 37, 38.8, 40.3, 42.8, 44.2, 51, 70 };
+            get => Math.Clamp(AppConfig.Get("fan_link_step_rpm", 100), 50, 500);
+            set => AppConfig.Set("fan_link_step_rpm", Math.Clamp(value, 50, 500));
+        }
 
+        public static int HoldUpSeconds
+        {
+            get => Math.Clamp(AppConfig.Get("fan_link_hold_up", 5), 1, 30);
+            set => AppConfig.Set("fan_link_hold_up", Math.Clamp(value, 1, 30));
+        }
+
+        public static int HoldDownSeconds
+        {
+            get => Math.Clamp(AppConfig.Get("fan_link_hold_down", 6), 1, 30);
+            set => AppConfig.Set("fan_link_hold_down", Math.Clamp(value, 1, 30));
+        }
+
+        static double[] BuildCpuDefaultTable()
+        {
+            int[] ad = { 0, 1, 5, 10, 15, 20, 25, 35, 50, 64, 80, 100 };
+            double[] ar = { 0, 1900, 2150, 2450, 2750, 3000, 3250, 3750, 4450, 5000, 6000, 7200 };
+            return InterpolateTable(ad, ar);
+        }
+
+        static double[] BuildGpuDefaultTable()
+        {
+            // Measured on GA401QM: duty 0 stops the GPU fan; 1%-3% already spins at ~1900-2100 RPM.
+            int[] ad = { 0, 1, 4, 7, 10, 14, 18, 21, 25, 29, 33, 37, 41, 45, 47, 60, 100 };
+            double[] ar = { 0, 1900, 2100, 2350, 2450, 2700, 2850, 3000, 3280, 3500, 3700, 3880, 4030, 4280, 4420, 5100, 7000 };
+            return InterpolateTable(ad, ar);
+        }
+
+        static double[] InterpolateTable(int[] ad, double[] ar)
+        {
             double[] t = new double[101];
             int a = 0;
             for (int d = 0; d <= 100; d++)
@@ -50,39 +87,63 @@ namespace GHelper.Fan
             return t;
         }
 
-        // Refine the table from an actual (duty, observed RPM) pair
-        static void Learn(int duty, int gpuFan)
+        // Refine a fan's duty->RPM table from a settled (duty, observed RPM) sample.
+        static void Learn(double[] table, int duty, int observedRpm)
         {
-            if (duty < 0 || duty > 100 || gpuFan < 0) return;
+            if (duty <= 0 || duty > 100 || observedRpm <= 0) return;
 
-            learned[duty] = learned[duty] * 0.75 + gpuFan * 0.25;
+            double oldVal = table[duty];
+            double newVal = oldVal * 0.8 + observedRpm * 0.2;
+            double delta = newVal - oldVal;
+            table[duty] = newVal;
 
-            // keep the curve monotonic so the inversion stays well defined
-            for (int d = 1; d <= 100; d++)
-                if (learned[d] < learned[d - 1]) learned[d] = learned[d - 1];
+            // Gently propagate part of the calibration shift to nearby duties (±3%)
+            // so the inverse lookup stays smooth across adjacent steps.
+            for (int offset = 1; offset <= 3; offset++)
+            {
+                double w = 0.5 / offset;
+                if (duty - offset >= 1) table[duty - offset] += delta * w;
+                if (duty + offset <= 100) table[duty + offset] += delta * w;
+            }
+
+            // Keep the curve strictly non-decreasing from duty 1..100
+            table[0] = 0;
+            if (table[1] < 1500) table[1] = 1500;
+            for (int d = 2; d <= 100; d++)
+                if (table[d] < table[d - 1]) table[d] = table[d - 1];
         }
 
-        // Inverse lookup: smallest duty whose observed RPM is closest to target
-        static int DutyFor(double target)
+        // Inverse lookup: duty (0..100) whose expected RPM is closest to targetRpm.
+        static int DutyFor(double[] table, double targetRpm)
         {
-            int best = 0;
+            if (targetRpm <= 0) return 0;
+
+            int best = 1;
             double bestErr = double.MaxValue;
-            for (int d = 0; d <= 100; d++)
+            for (int d = 1; d <= 100; d++)
             {
-                double err = Math.Abs(learned[d] - target);
-                if (err < bestErr - 1e-9) { bestErr = err; best = d; }
+                double err = Math.Abs(table[d] - targetRpm);
+                if (err < bestErr - 1e-6)
+                {
+                    bestErr = err;
+                    best = d;
+                }
             }
             return best;
         }
 
-        // Called when something else (AutoFans on a mode/power change) has rewritten the GPU
-        // curve, so the next tick repaints it even if the fan speeds did not move.
+        // Called when AutoFans (mode change or user editing the CPU curve) has overwritten
+        // the EC curves. Keep currentTargetRpm and ramp timer intact so editing the curve
+        // smoothly ramps from the current speed instead of jolting the fans, and only force
+        // the EC flat curves to be re-written on the next tick.
         public static void Invalidate()
         {
             lock (gate)
             {
-                lastPct = -1;
-                holdTicks = 0;
+                cpuLastDuty = -1;
+                gpuLastDuty = -1;
+                cpuHoldTicks = 0;
+                gpuHoldTicks = 0;
             }
             if (timer is not null && timer.Enabled) Tick();
         }
@@ -93,13 +154,11 @@ namespace GHelper.Fan
             {
                 if (timer is null)
                 {
-                    timer = new System.Timers.Timer(INTERVAL);
+                    timer = new System.Timers.Timer(TICK_MS);
                     timer.Elapsed += (_, _) => Tick();
                 }
                 timer.Enabled = true;
-                lastPct = -1;
-                holdTicks = 0;
-                filteredFan = -1;
+                ResetStateLocked();
             }
             Tick();
         }
@@ -107,26 +166,38 @@ namespace GHelper.Fan
         public static void Stop()
         {
             if (timer is not null) timer.Enabled = false;
-            Logger.WriteLine("FanLink: disabled, GPU curve restored");
+            Logger.WriteLine("FanLink: disabled, CPU/GPU curves restored");
             Restore();
         }
 
-        // Hands the GPU fan back to its own curve
         public static void Restore()
         {
             lock (gate)
             {
-                lastPct = -1;
-                holdTicks = 0;
-                filteredFan = -1;
+                ResetStateLocked();
             }
             try
             {
                 byte[] gpuCurve = AppConfig.GetFanConfig(AsusFan.GPU);
                 if (gpuCurve.Length == 16)
                     Program.acpi?.SetFanCurve(AsusFan.GPU, gpuCurve);
+
+                byte[] cpuCurve = AppConfig.GetFanConfig(AsusFan.CPU);
+                if (cpuCurve.Length == 16)
+                    Program.acpi?.SetFanCurve(AsusFan.CPU, cpuCurve);
             }
             catch { }
+        }
+
+        static void ResetStateLocked()
+        {
+            cpuTempFiltered = -1;
+            currentTargetRpm = -1;
+            lastStepUtc = DateTime.MinValue;
+            cpuLastDuty = -1;
+            gpuLastDuty = -1;
+            cpuHoldTicks = 0;
+            gpuHoldTicks = 0;
         }
 
         static void Tick()
@@ -135,94 +206,222 @@ namespace GHelper.Fan
             {
                 try
                 {
-                    if (!Enabled) { lastPct = -1; holdTicks = 0; return; }
+                    if (!Enabled)
+                    {
+                        ResetStateLocked();
+                        return;
+                    }
                     if (Program.acpi is null) return;
 
-                    int cpuRaw = Program.acpi.GetFan(AsusFan.CPU);
-                    int gpuFan = Program.acpi.GetFan(AsusFan.GPU);
+                    float? cpuTemp = HardwareControl.GetCPUTemp();
+                    if (cpuTemp is null || cpuTemp.Value <= 0) return;
 
-                    // Learn only when the duty has been stable for a full tick (≥6 s since the
-                    // write): the EC ramps the fan over a few seconds, an early sample would
-                    // still show the previous speed and poison the table.
-                    if (lastPct >= 0 && holdTicks >= 1)
+                    // Low-pass filter CPU temperature to absorb ±1-2C sensor jitter
+                    cpuTempFiltered = cpuTempFiltered < 0
+                        ? cpuTemp.Value
+                        : cpuTempFiltered * 0.75 + cpuTemp.Value * 0.25;
+
+                    int cpuRaw = Program.acpi.GetFan(AsusFan.CPU);
+                    int gpuRaw = Program.acpi.GetFan(AsusFan.GPU);
+                    int cpuActualRpm = cpuRaw > 0 ? cpuRaw * 100 : 0;
+                    int gpuActualRpm = gpuRaw > 0 ? gpuRaw * 100 : 0;
+
+                    // Online self-calibration once each fan has settled for >= SETTLE_TICKS seconds
+                    if (cpuLastDuty > 0)
                     {
-                        Learn(lastPct, gpuFan);
-                        holdTicks++;
+                        cpuHoldTicks++;
+                        if (cpuHoldTicks >= SETTLE_TICKS && cpuActualRpm > 0)
+                            Learn(cpuLearned, cpuLastDuty, cpuActualRpm);
+                    }
+                    if (gpuLastDuty > 0)
+                    {
+                        gpuHoldTicks++;
+                        if (gpuHoldTicks >= SETTLE_TICKS && gpuActualRpm > 0)
+                            Learn(gpuLearned, gpuLastDuty, gpuActualRpm);
                     }
 
-                    int target;
-                    if (cpuRaw < 0)
+                    // 1. Evaluate steady-state desired RPM from CPU curve (only CPU temp drives it)
+                    byte[] cpuCurve = AppConfig.GetFanConfig(AsusFan.CPU);
+                    if (cpuCurve.Length != 16) return;
+
+                    double curvePct = CurveAt(cpuCurve, cpuTempFiltered);
+                    double desiredRpm = CurvePctToRpm(curvePct);
+
+                    // GPU high-temperature safety valve (>85C raises steady-state target floor;
+                    // below 90C it still obeys the slow slope; >=90C EC hardware takes over).
+                    float? gpuTemp = HardwareControl.GetGPUTemp();
+                    if (gpuTemp is not null && gpuTemp.Value > 85)
                     {
-                        // GetFan reports -1 both for a fully stopped fan and for a failed read.
-                        // Only treat it as stopped when the CPU is cool, otherwise keep last value.
-                        filteredFan = -1;
-                        float? cpuTemp = HardwareControl.GetCPUTemp();
-                        if (cpuTemp is null || cpuTemp > 60) { holdTicks++; return; }
-                        target = 0;
+                        desiredRpm = Math.Max(desiredRpm, gpuTemp.Value > 90 ? 5500 : 4500);
+                    }
+
+                    int step = StepRpm;
+                    int holdUp = HoldUpSeconds;
+                    int holdDown = HoldDownSeconds;
+                    DateTime now = DateTime.UtcNow;
+
+                    // 2. Initialize unified target RPM smoothly from current actual fan speed
+                    bool targetChanged = false;
+                    if (currentTargetRpm < 0)
+                    {
+                        if (cpuActualRpm > 0 && gpuActualRpm > 0)
+                            currentTargetRpm = Math.Round(((cpuActualRpm + gpuActualRpm) / 2.0) / step) * step;
+                        else if (cpuActualRpm > 0)
+                            currentTargetRpm = Math.Round(cpuActualRpm / (double)step) * step;
+                        else if (gpuActualRpm > 0)
+                            currentTargetRpm = Math.Round(gpuActualRpm / (double)step) * step;
+                        else
+                            currentTargetRpm = desiredRpm <= 0 ? 0 : Math.Max(MIN_SPIN_RPM, Math.Round(desiredRpm / step) * step);
+
+                        lastStepUtc = now;
+                        targetChanged = true;
                     }
                     else
                     {
-                        if (filteredFan < 0) filteredFan = cpuRaw;
-                        else
+                        // 3. Step-and-hold slow ramp toward desiredRpm
+                        double diff = desiredRpm - currentTargetRpm;
+                        if (Math.Abs(diff) >= step * 0.5)
                         {
-                            // Asymmetric low-pass: 0.1 keeps a steady fan smooth. Only a big
-                            // sustained load change (>1500 RPM away from the filtered value)
-                            // switches to 0.5 so the GPU catches up in ~2 ticks instead of
-                            // lagging ~30 s. The threshold must stay above the CPU fan's own
-                            // idle jitter (measured 23-33, i.e. ±500 RPM around the mean),
-                            // otherwise the filter starts amplifying that jitter.
-                            double alpha = Math.Abs(cpuRaw - filteredFan) > 15 ? 0.5 : 0.1;
-                            filteredFan += (cpuRaw - filteredFan) * alpha;
+                            bool goingUp = diff > 0;
+                            int requiredHold = goingUp ? holdUp : holdDown;
+
+                            if ((now - lastStepUtc).TotalSeconds >= requiredHold)
+                            {
+                                double nextTarget;
+                                if (goingUp)
+                                {
+                                    if (currentTargetRpm <= 0 && desiredRpm >= MIN_SPIN_RPM)
+                                        nextTarget = MIN_SPIN_RPM;
+                                    else
+                                        nextTarget = Math.Min(desiredRpm, currentTargetRpm + step);
+                                }
+                                else
+                                {
+                                    if (desiredRpm <= 0 && currentTargetRpm <= MIN_SPIN_RPM)
+                                        nextTarget = 0;
+                                    else
+                                        nextTarget = Math.Max(desiredRpm, currentTargetRpm - step);
+                                }
+
+                                if (Math.Abs(nextTarget - currentTargetRpm) >= 1)
+                                {
+                                    currentTargetRpm = nextTarget;
+                                    lastStepUtc = now;
+                                    targetChanged = true;
+                                }
+                            }
                         }
-                        target = (int)Math.Round(filteredFan);
                     }
 
-                    // Already in sync (±100 RPM): leave the duty alone
-                    if (lastPct >= 0 && Math.Abs(gpuFan - target) <= TOLERANCE)
+                    // 4. Convert the SAME currentTargetRpm into CPU and GPU duties
+                    int wantedCpuDuty = DutyFor(cpuLearned, currentTargetRpm);
+                    int wantedGpuDuty = DutyFor(gpuLearned, currentTargetRpm);
+
+                    // Decide whether to write each fan:
+                    // - Always write when invalidated (lastDuty < 0) or when target stepped
+                    // - Otherwise only trim if settled >= SETTLE_TICKS and actual RPM is off by >= TRIM_DEADBAND_RPM
+                    bool writeCpu = cpuLastDuty < 0
+                        || (targetChanged && wantedCpuDuty != cpuLastDuty)
+                        || (cpuHoldTicks >= SETTLE_TICKS
+                            && currentTargetRpm > 0
+                            && cpuActualRpm > 0
+                            && Math.Abs(cpuActualRpm - currentTargetRpm) >= TRIM_DEADBAND_RPM
+                            && wantedCpuDuty != cpuLastDuty);
+
+                    bool writeGpu = gpuLastDuty < 0
+                        || (targetChanged && wantedGpuDuty != gpuLastDuty)
+                        || (gpuHoldTicks >= SETTLE_TICKS
+                            && currentTargetRpm > 0
+                            && gpuActualRpm > 0
+                            && Math.Abs(gpuActualRpm - currentTargetRpm) >= TRIM_DEADBAND_RPM
+                            && wantedGpuDuty != gpuLastDuty);
+
+                    if (!writeCpu && !writeGpu) return;
+
+                    // When trimming without a target step, limit duty trim to ±2% so calibration
+                    // never causes an audible jump.
+                    int nextCpuDuty = wantedCpuDuty;
+                    if (!targetChanged && cpuLastDuty >= 0 && writeCpu)
+                        nextCpuDuty = cpuLastDuty + Math.Clamp(wantedCpuDuty - cpuLastDuty, -2, 2);
+
+                    int nextGpuDuty = wantedGpuDuty;
+                    if (!targetChanged && gpuLastDuty >= 0 && writeGpu)
+                        nextGpuDuty = gpuLastDuty + Math.Clamp(wantedGpuDuty - gpuLastDuty, -2, 2);
+
+                    int cpuRes = 1, gpuRes = 1;
+                    if (writeCpu && nextCpuDuty != cpuLastDuty)
                     {
-                        holdTicks++;
-                        return;
+                        cpuLastDuty = nextCpuDuty;
+                        cpuHoldTicks = 0;
+                        cpuRes = Program.acpi.SetFanCurve(AsusFan.CPU, SafeFlatCurve(nextCpuDuty));
                     }
-
-                    int pct = DutyFor(target);
-
-                    // Safety valve: a hot GPU must still be able to spin its fan up, otherwise
-                    // a CPU-idle / GPU-loaded workload would cook the GPU.
-                    float? gpuTemp = HardwareControl.GetGPUTemp();
-                    if (gpuTemp is not null && gpuTemp > 0)
+                    else
                     {
-                        if (gpuTemp > 90) pct = Math.Max(pct, 80);
-                        else if (gpuTemp > 80) pct = Math.Max(pct, 50);
+                        writeCpu = false;
                     }
 
-                    pct = Math.Clamp(pct, 0, 100);
-
-                    if (pct == lastPct)
+                    if (writeGpu && nextGpuDuty != gpuLastDuty)
                     {
-                        holdTicks++;
-                        return;
+                        gpuLastDuty = nextGpuDuty;
+                        gpuHoldTicks = 0;
+                        gpuRes = Program.acpi.SetFanCurve(AsusFan.GPU, SafeFlatCurve(nextGpuDuty));
+                    }
+                    else
+                    {
+                        writeGpu = false;
                     }
 
-                    lastPct = pct;
-                    holdTicks = 0;
-
-                    int result = Program.acpi.SetFanCurve(AsusFan.GPU, FlatCurve(pct));
-                    Logger.WriteLine($"FanLink: CPU {cpuRaw}->{target} / GPU {gpuFan} -> duty {pct}% [{(result == 1 ? "OK" : "FAIL " + result)}]");
+                    if (writeCpu || writeGpu)
+                    {
+                        Logger.WriteLine(
+                            $"FanLinkSync: T={cpuTemp.Value:0}->{cpuTempFiltered:0.0}C " +
+                            $"desired={desiredRpm:0} target={currentTargetRpm:0} " +
+                            $"CPU={cpuActualRpm}(d={cpuLastDuty}%{(writeCpu ? (cpuRes == 1 ? "*" : "!FAIL") : "")}) " +
+                            $"GPU={gpuActualRpm}(d={gpuLastDuty}%{(writeGpu ? (gpuRes == 1 ? "*" : "!FAIL") : "")})");
+                    }
                 }
                 catch { }
             }
         }
 
-        // Every output point equals pct, so the EC produces pct for any GPU temperature
-        static byte[] FlatCurve(int pct)
+        // Convert UI curve percentage (0..100) to RPM matching Fans.cs ChartYLabel()
+        static double CurvePctToRpm(double pct)
+        {
+            if (pct <= 0.5) return 0;
+            int minRpm = FanSensorControl.GetFanMin(AsusFan.CPU) * 100;
+            int maxRpm = FanSensorControl.GetFanMax(AsusFan.CPU) * 100;
+            return minRpm + (maxRpm - minRpm) * (Math.Clamp(pct, 0, 100) / 100.0);
+        }
+
+        // Flat at pct up to 80C, then a guaranteed hardware safety ramp to 80% at 90C
+        // and 100% at 100C. Written to BOTH CPU and GPU so neither can overheat even if
+        // G-Helper stops running.
+        static byte[] SafeFlatCurve(int pct)
         {
             byte[] curve = new byte[16];
-            for (int i = 0; i < 8; i++)
-            {
-                curve[i] = temps[i];
-                curve[8 + i] = (byte)Math.Clamp(pct, 0, 100);
-            }
+            int c = Math.Clamp(pct, 0, 100);
+            for (int i = 0; i < 8; i++) curve[i] = temps[i];
+            curve[8] = curve[9] = curve[10] = curve[11] = curve[12] = curve[13] = (byte)c;
+            curve[14] = (byte)Math.Max(c, 80);
+            curve[15] = 100;
             return curve;
+        }
+
+        // Evaluate a 16-byte fan curve (bytes 0-7 temps, 8-15 duty%) at a temperature
+        static double CurveAt(byte[] curve, double temp)
+        {
+            if (temp <= curve[0]) return curve[8];
+            for (int i = 0; i < 7; i++)
+            {
+                int t1 = curve[i], t2 = curve[i + 1];
+                if (temp <= t2)
+                {
+                    if (t2 == t1) return curve[9 + i];
+                    double ratio = (temp - t1) / (t2 - t1);
+                    return curve[8 + i] + ratio * (curve[9 + i] - curve[8 + i]);
+                }
+            }
+            return curve[15];
         }
     }
 }

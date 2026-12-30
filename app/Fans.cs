@@ -38,6 +38,11 @@ namespace GHelper
 
         FanSensorControl fanSensorControl;
 
+        Panel? panelFanLinkRamp;
+        RNumericUpDown? numFanLinkStep;
+        RNumericUpDown? numFanLinkHoldUp;
+        RNumericUpDown? numFanLinkHoldDown;
+
         static int gpuPowerBase = 0;
         static bool isGPUPower => gpuPowerBase > 0;
         static bool clampFanDots = AppConfig.IsClampFanDots();
@@ -81,6 +86,8 @@ namespace GHelper
             labelHysteresisDown.Text = Properties.Strings.HysteresisDown;
             buttonReadLimits.Text = Properties.Strings.ReadLimits;
             buttonDownload.Text = Properties.Strings.InstallPawnIODriver;
+
+            InitFanLinkRampPanel();
 
             InitTheme(true);
 
@@ -859,10 +866,11 @@ namespace GHelper
             {
                 case AsusFan.CPU:
                     title = Properties.Strings.FanProfileCPU + scale;
+                    if (FanLinkControl.Enabled) title += " — 双扇同步目标曲线（慢斜率）";
                     break;
                 case AsusFan.GPU:
                     title = Properties.Strings.FanProfileGPU + scale;
-                    if (FanLinkControl.Enabled) title += " — CPU 联动中，已锁定";
+                    if (FanLinkControl.Enabled) title += " — 已同步 CPU 目标转速";
                     break;
                 case AsusFan.Mid:
                     title = Properties.Strings.FanProfileMid + scale;
@@ -920,20 +928,113 @@ namespace GHelper
             UpdateFanLinkLock();
         }
 
-        // While FanLink drives the GPU fan from the CPU curve, any edit here would be
-        // overwritten within seconds, so the GPU chart is locked and says why.
+        // Build the synchronized slow-ramp configuration bar inside panelFans
+        // (Step RPM / Hold Up seconds / Hold Down seconds). Persisted immediately via AppConfig.
+        private void InitFanLinkRampPanel()
+        {
+            panelFanLinkRamp = new Panel
+            {
+                Name = "panelFanLinkRamp",
+                Dock = DockStyle.Bottom,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10, 4, 10, 4),
+                Margin = new Padding(0)
+            };
+
+            var table = new TableLayoutPanel
+            {
+                Name = "tableFanLinkRamp",
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 6,
+                RowCount = 1,
+                Margin = new Padding(0),
+                Padding = new Padding(0)
+            };
+
+            for (int i = 0; i < 6; i++)
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            Label MakeLabel(string text, int leftMargin) => new Label
+            {
+                Text = text,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(leftMargin, 4, 4, 4)
+            };
+
+            RNumericUpDown MakeNum(string name, int min, int max, int inc, int val, int width) => new RNumericUpDown
+            {
+                Name = name,
+                Minimum = min,
+                Maximum = max,
+                Increment = inc,
+                Value = Math.Clamp(val, min, max),
+                Width = width,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(2, 2, 8, 2),
+                TextAlign = HorizontalAlignment.Center
+            };
+
+            numFanLinkStep = MakeNum("numFanLinkStep", 50, 500, 50, FanLinkControl.StepRpm, 64);
+            numFanLinkHoldUp = MakeNum("numFanLinkHoldUp", 1, 30, 1, FanLinkControl.HoldUpSeconds, 54);
+            numFanLinkHoldDown = MakeNum("numFanLinkHoldDown", 1, 30, 1, FanLinkControl.HoldDownSeconds, 54);
+
+            numFanLinkStep.ValueChanged += (_, _) =>
+            {
+                FanLinkControl.StepRpm = (int)numFanLinkStep.Value;
+                Logger.WriteLine($"FanLinkRamp: step={FanLinkControl.StepRpm}RPM");
+            };
+            numFanLinkHoldUp.ValueChanged += (_, _) =>
+            {
+                FanLinkControl.HoldUpSeconds = (int)numFanLinkHoldUp.Value;
+                Logger.WriteLine($"FanLinkRamp: holdUp={FanLinkControl.HoldUpSeconds}s");
+            };
+            numFanLinkHoldDown.ValueChanged += (_, _) =>
+            {
+                FanLinkControl.HoldDownSeconds = (int)numFanLinkHoldDown.Value;
+                Logger.WriteLine($"FanLinkRamp: holdDown={FanLinkControl.HoldDownSeconds}s");
+            };
+
+            table.Controls.Add(MakeLabel("同步慢斜率  步长(RPM):", 4), 0, 0);
+            table.Controls.Add(numFanLinkStep, 1, 0);
+            table.Controls.Add(MakeLabel("升速停留(秒):", 8), 2, 0);
+            table.Controls.Add(numFanLinkHoldUp, 3, 0);
+            table.Controls.Add(MakeLabel("降速停留(秒):", 8), 4, 0);
+            table.Controls.Add(numFanLinkHoldDown, 5, 0);
+
+            panelFanLinkRamp.Controls.Add(table);
+            panelFans.Controls.Add(panelFanLinkRamp);
+
+            // Place right above panelApplyFans (and below tableFanCharts / panelHysteresis)
+            int applyIdx = panelFans.Controls.GetChildIndex(panelApplyFans);
+            panelFans.Controls.SetChildIndex(panelFanLinkRamp, Math.Max(0, applyIdx));
+        }
+
+        // While FanLink is active, CPU curve remains editable as the shared steady-state
+        // target RPM curve, while GPU curve is locked and synchronized to CPU target RPM.
         public void UpdateFanLinkLock()
         {
             bool linked = FanLinkControl.Enabled;
 
+            chartCPU.Enabled = true;
             chartGPU.Enabled = !linked;
 
             // Titles may not be built yet if this runs before InitFans
+            if (chartCPU.Titles.Count > 0)
+            {
+                string scaleCpu = TempHelper.IsFahrenheit ? ", RPM/°F" : ", RPM/°C";
+                chartCPU.Titles[0].Text = Properties.Strings.FanProfileCPU + scaleCpu
+                    + (linked ? " — 双扇同步目标曲线（慢斜率）" : "");
+            }
             if (chartGPU.Titles.Count > 0)
             {
                 string scale = TempHelper.IsFahrenheit ? ", RPM/°F" : ", RPM/°C";
                 chartGPU.Titles[0].Text = Properties.Strings.FanProfileGPU + scale
-                    + (linked ? " — CPU 联动中，已锁定" : "");
+                    + (linked ? " — 已同步 CPU 目标转速" : "");
             }
         }
 
@@ -1285,10 +1386,10 @@ namespace GHelper
 
             if (reset || AsusACPI.IsInvalidCurve(curve))
             {
-                // While FanLink owns the GPU curve the EC holds linked values, not the user's.
-                // Put the user's own curve back first, otherwise Reset would save linked values
-                // into config and permanently overwrite the profile.
-                if (device == AsusFan.GPU && FanLinkControl.Enabled)
+                // While FanLink owns the fan curves the EC holds linked/smoothed values, not
+                // the user's. Put the user's own curve back first, otherwise Reset would save
+                // linked values into config and permanently overwrite the profile.
+                if ((device == AsusFan.GPU || device == AsusFan.CPU) && FanLinkControl.Enabled)
                     FanLinkControl.Restore();
 
                 curve = Program.acpi.GetFanCurve(device, Modes.GetCurrentBase());
