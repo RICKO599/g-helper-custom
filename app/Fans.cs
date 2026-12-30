@@ -866,11 +866,11 @@ namespace GHelper
             {
                 case AsusFan.CPU:
                     title = Properties.Strings.FanProfileCPU + scale;
-                    if (FanLinkControl.Enabled) title += " — 双扇同步目标曲线（慢斜率）";
+                    if (FanLinkControl.Enabled) title += " — 双扇同步中，已锁定";
                     break;
                 case AsusFan.GPU:
                     title = Properties.Strings.FanProfileGPU + scale;
-                    if (FanLinkControl.Enabled) title += " — 已同步 CPU 目标转速";
+                    if (FanLinkControl.Enabled) title += " — 已同步 CPU 目标转速，已锁定";
                     break;
                 case AsusFan.Mid:
                     title = Properties.Strings.FanProfileMid + scale;
@@ -1008,27 +1008,30 @@ namespace GHelper
             panelFans.Controls.SetChildIndex(panelFanLinkRamp, Math.Max(0, applyIdx));
         }
 
-        // While FanLink is active, CPU curve remains editable as the shared steady-state
-        // target RPM curve, while GPU curve is locked and synchronized to CPU target RPM.
+        // While FanLink is active, lock CPU/GPU curves and ramp parameter inputs to prevent
+        // accidental edits; unchecking unlocks everything for editing, and re-checking locks
+        // and immediately applies the updated curve and ramp settings.
         public void UpdateFanLinkLock()
         {
             bool linked = FanLinkControl.Enabled;
 
-            chartCPU.Enabled = true;
+            chartCPU.Enabled = !linked;
             chartGPU.Enabled = !linked;
+            if (panelFanLinkRamp is not null)
+                panelFanLinkRamp.Enabled = !linked;
 
             // Titles may not be built yet if this runs before InitFans
             if (chartCPU.Titles.Count > 0)
             {
                 string scaleCpu = TempHelper.IsFahrenheit ? ", RPM/°F" : ", RPM/°C";
                 chartCPU.Titles[0].Text = Properties.Strings.FanProfileCPU + scaleCpu
-                    + (linked ? " — 双扇同步目标曲线（慢斜率）" : "");
+                    + (linked ? " — 双扇同步中，已锁定" : "");
             }
             if (chartGPU.Titles.Count > 0)
             {
                 string scale = TempHelper.IsFahrenheit ? ", RPM/°F" : ", RPM/°C";
                 chartGPU.Titles[0].Text = Properties.Strings.FanProfileGPU + scale
-                    + (linked ? " — 已同步 CPU 目标转速" : "");
+                    + (linked ? " — 已同步 CPU 目标转速，已锁定" : "");
             }
         }
 
