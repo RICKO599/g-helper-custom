@@ -21,7 +21,9 @@ namespace GHelper.Fan
         const int SETTLE_TICKS = 10;       // Wait >=10 s after duty write before learning/trimming
         const int TRIM_DEADBAND_RPM = 350; // Only trim on filtered RPM if persistently off by >=350 RPM
 
-        static readonly byte[] temps = { 30, 40, 50, 60, 70, 80, 90, 100 };
+        // Flat up to EC 90C so Ryzen EC sensor offset (~8-12C above package temp) never
+        // prematurely hits the safety cliff at 70C package temp; emergency hardware ramp at 98C/105C.
+        static readonly byte[] temps = { 30, 40, 50, 60, 70, 90, 98, 105 };
 
         static System.Timers.Timer? timer;
         static readonly object gate = new object();
@@ -30,6 +32,8 @@ namespace GHelper.Fan
         static double cpuRpmFiltered = -1;
         static double gpuRpmFiltered = -1;
         static double currentTargetRpm = -1;
+        static bool cpuEcOverrideLatched;
+        static int cpuEcReleaseTicks;
         static DateTime lastStepUtc = DateTime.MinValue;
 
         static int cpuLastDuty = -1;
@@ -37,7 +41,9 @@ namespace GHelper.Fan
         static int cpuHoldTicks;
         static int gpuHoldTicks;
 
-        // Per-fan learned duty% (0..100) -> RPM tables (monotonic)
+        // Per-fan baseline & learned duty% (0..100) -> RPM tables (monotonic)
+        static readonly double[] cpuBaseline = BuildCpuDefaultTable();
+        static readonly double[] gpuBaseline = BuildGpuDefaultTable();
         static readonly double[] cpuLearned = BuildCpuDefaultTable();
         static readonly double[] gpuLearned = BuildGpuDefaultTable();
 
@@ -197,6 +203,8 @@ namespace GHelper.Fan
             cpuRpmFiltered = -1;
             gpuRpmFiltered = -1;
             currentTargetRpm = -1;
+            cpuEcOverrideLatched = false;
+            cpuEcReleaseTicks = 0;
             lastStepUtc = DateTime.MinValue;
             cpuLastDuty = -1;
             gpuLastDuty = -1;
@@ -243,18 +251,57 @@ namespace GHelper.Fan
                     else if (gpuLastDuty == 0)
                         gpuRpmFiltered = 0;
 
+                    // Detect EC firmware minimum-speed override with hysteresis latch (e.g. GA401QM
+                    // Turbo mode forces CPU >= ~3400 RPM whenever CPU temp >= 70C regardless of
+                    // low duty). Latching prevents the 3000<->3200 limit cycle when cpuDuty climbs
+                    // up to meet the EC floor, and only releases once CPU cools below 68C for >=8s
+                    // or actual RPM drops below target.
+                    bool cpuExceedsBaseline = cpuLastDuty > 0
+                        && cpuRpmFiltered > 0
+                        && cpuRpmFiltered > cpuBaseline[cpuLastDuty] + 450;
+
+                    if (cpuExceedsBaseline)
+                    {
+                        cpuEcOverrideLatched = true;
+                        cpuEcReleaseTicks = 0;
+                    }
+                    else if (cpuEcOverrideLatched)
+                    {
+                        bool cooledDown = cpuTemp.Value < 68 && cpuTempFiltered < 68.5;
+                        bool rpmDropped = currentTargetRpm > 0 && cpuRpmFiltered > 0 && cpuRpmFiltered < currentTargetRpm - 150;
+                        if (cooledDown || rpmDropped)
+                        {
+                            cpuEcReleaseTicks++;
+                            if (cpuEcReleaseTicks >= 8)
+                            {
+                                cpuEcOverrideLatched = false;
+                                cpuEcReleaseTicks = 0;
+                            }
+                        }
+                        else
+                        {
+                            cpuEcReleaseTicks = 0;
+                        }
+                    }
+
+                    bool cpuEcOverride = cpuEcOverrideLatched;
+
+                    bool gpuEcOverride = gpuLastDuty > 0
+                        && gpuRpmFiltered > 0
+                        && gpuRpmFiltered > gpuBaseline[gpuLastDuty] + 500;
+
                     // Online self-calibration once each fan has settled for >= SETTLE_TICKS seconds,
-                    // using the filtered RPM so transient spikes never poison the lookup table.
+                    // using filtered RPM and skipping whenever EC firmware is overriding the fan.
                     if (cpuLastDuty > 0)
                     {
                         cpuHoldTicks++;
-                        if (cpuHoldTicks >= SETTLE_TICKS && cpuRpmFiltered > 0)
+                        if (cpuHoldTicks >= SETTLE_TICKS && cpuRpmFiltered > 0 && !cpuEcOverride)
                             Learn(cpuLearned, cpuLastDuty, (int)Math.Round(cpuRpmFiltered));
                     }
                     if (gpuLastDuty > 0)
                     {
                         gpuHoldTicks++;
-                        if (gpuHoldTicks >= SETTLE_TICKS && gpuRpmFiltered > 0)
+                        if (gpuHoldTicks >= SETTLE_TICKS && gpuRpmFiltered > 0 && !gpuEcOverride)
                             Learn(gpuLearned, gpuLastDuty, (int)Math.Round(gpuRpmFiltered));
                     }
 
@@ -278,6 +325,18 @@ namespace GHelper.Fan
                     int holdDown = HoldDownSeconds;
                     DateTime now = DateTime.UtcNow;
 
+                    // If EC firmware is persistently holding CPU above desiredRpm (e.g. Turbo 70C
+                    // floor at ~3400 RPM), raise effective desired RPM to match that floor so:
+                    // (a) GPU ramps up smoothly at StepRpm/HoldUpSeconds to stay in sync with CPU,
+                    // (b) cpuDuty tracks up smoothly too, so when CPU cools below 70C and EC releases
+                    //     the floor, CPU does NOT plunge to 1800 RPM — both fans descend together smoothly!
+                    double effectiveDesiredRpm = desiredRpm;
+                    if (cpuEcOverride && cpuRpmFiltered > effectiveDesiredRpm + step)
+                    {
+                        double ecFloorRpm = Math.Round(cpuRpmFiltered / step) * step;
+                        effectiveDesiredRpm = Math.Max(effectiveDesiredRpm, ecFloorRpm);
+                    }
+
                     // 2. Initialize unified target RPM smoothly from current actual fan speed
                     bool targetChanged = false;
                     if (currentTargetRpm < 0)
@@ -289,7 +348,7 @@ namespace GHelper.Fan
                         else if (gpuActualRpm > 0)
                             currentTargetRpm = Math.Round(gpuActualRpm / (double)step) * step;
                         else
-                            currentTargetRpm = desiredRpm <= 0 ? 0 : Math.Max(MIN_SPIN_RPM, Math.Round(desiredRpm / step) * step);
+                            currentTargetRpm = effectiveDesiredRpm <= 0 ? 0 : Math.Max(MIN_SPIN_RPM, Math.Round(effectiveDesiredRpm / step) * step);
 
                         lastStepUtc = now;
                         targetChanged = true;
@@ -298,7 +357,7 @@ namespace GHelper.Fan
                     {
                         // 3. Step-and-hold slow ramp with full-step hysteresis (>= step) so small
                         // temperature wiggles cannot oscillate the target back and forth.
-                        double diff = desiredRpm - currentTargetRpm;
+                        double diff = effectiveDesiredRpm - currentTargetRpm;
                         if (Math.Abs(diff) >= step)
                         {
                             bool goingUp = diff > 0;
@@ -309,14 +368,14 @@ namespace GHelper.Fan
                                 double nextTarget;
                                 if (goingUp)
                                 {
-                                    if (currentTargetRpm <= 0 && desiredRpm >= MIN_SPIN_RPM)
+                                    if (currentTargetRpm <= 0 && effectiveDesiredRpm >= MIN_SPIN_RPM)
                                         nextTarget = MIN_SPIN_RPM;
                                     else
                                         nextTarget = currentTargetRpm + step;
                                 }
                                 else
                                 {
-                                    if (desiredRpm <= 0 && currentTargetRpm <= MIN_SPIN_RPM)
+                                    if (effectiveDesiredRpm <= 0 && currentTargetRpm <= MIN_SPIN_RPM)
                                         nextTarget = 0;
                                     else
                                         nextTarget = Math.Max(0, currentTargetRpm - step);
@@ -336,13 +395,23 @@ namespace GHelper.Fan
                     int wantedCpuDuty = DutyFor(cpuLearned, currentTargetRpm);
                     int wantedGpuDuty = DutyFor(gpuLearned, currentTargetRpm);
 
+                    // Anti-windup floor: never let calibration push duty far below physical baseline
+                    if (currentTargetRpm > 0)
+                    {
+                        int minCpuDuty = Math.Max(1, DutyFor(cpuBaseline, currentTargetRpm) - 3);
+                        int minGpuDuty = Math.Max(1, DutyFor(gpuBaseline, currentTargetRpm) - 3);
+                        wantedCpuDuty = Math.Max(wantedCpuDuty, minCpuDuty);
+                        wantedGpuDuty = Math.Max(wantedGpuDuty, minGpuDuty);
+                    }
+
                     // Decide whether to write each fan:
                     // - Always write when invalidated (lastDuty < 0) or when target stepped
-                    // - During a hold plateau, only trim by ±1% if FILTERED RPM is persistently
-                    //   off by >= TRIM_DEADBAND_RPM (350 RPM) after >= SETTLE_TICKS (10s).
+                    // - During a hold plateau, only trim by ±1% if NOT under EC override and FILTERED
+                    //   RPM is persistently off by >= TRIM_DEADBAND_RPM (350 RPM) after >= SETTLE_TICKS (10s).
                     bool writeCpu = cpuLastDuty < 0
                         || (targetChanged && wantedCpuDuty != cpuLastDuty)
-                        || (cpuHoldTicks >= SETTLE_TICKS
+                        || (!cpuEcOverride
+                            && cpuHoldTicks >= SETTLE_TICKS
                             && currentTargetRpm > 0
                             && cpuRpmFiltered > 0
                             && Math.Abs(cpuRpmFiltered - currentTargetRpm) >= TRIM_DEADBAND_RPM
@@ -350,54 +419,56 @@ namespace GHelper.Fan
 
                     bool writeGpu = gpuLastDuty < 0
                         || (targetChanged && wantedGpuDuty != gpuLastDuty)
-                        || (gpuHoldTicks >= SETTLE_TICKS
+                        || (!gpuEcOverride
+                            && gpuHoldTicks >= SETTLE_TICKS
                             && currentTargetRpm > 0
                             && gpuRpmFiltered > 0
                             && Math.Abs(gpuRpmFiltered - currentTargetRpm) >= TRIM_DEADBAND_RPM
                             && wantedGpuDuty != gpuLastDuty);
 
-                    if (!writeCpu && !writeGpu) return;
-
-                    // When trimming without a target step, limit duty trim to ±1% so calibration
-                    // never causes an audible jump.
-                    int nextCpuDuty = wantedCpuDuty;
-                    if (!targetChanged && cpuLastDuty >= 0 && writeCpu)
-                        nextCpuDuty = cpuLastDuty + Math.Clamp(wantedCpuDuty - cpuLastDuty, -1, 1);
-
-                    int nextGpuDuty = wantedGpuDuty;
-                    if (!targetChanged && gpuLastDuty >= 0 && writeGpu)
-                        nextGpuDuty = gpuLastDuty + Math.Clamp(wantedGpuDuty - gpuLastDuty, -1, 1);
-
-                    int cpuRes = 1, gpuRes = 1;
-                    if (writeCpu && nextCpuDuty != cpuLastDuty)
-                    {
-                        cpuLastDuty = nextCpuDuty;
-                        cpuHoldTicks = 0;
-                        cpuRes = Program.acpi.SetFanCurve(AsusFan.CPU, SafeFlatCurve(nextCpuDuty));
-                    }
-                    else
-                    {
-                        writeCpu = false;
-                    }
-
-                    if (writeGpu && nextGpuDuty != gpuLastDuty)
-                    {
-                        gpuLastDuty = nextGpuDuty;
-                        gpuHoldTicks = 0;
-                        gpuRes = Program.acpi.SetFanCurve(AsusFan.GPU, SafeFlatCurve(nextGpuDuty));
-                    }
-                    else
-                    {
-                        writeGpu = false;
-                    }
-
                     if (writeCpu || writeGpu)
                     {
-                        Logger.WriteLine(
-                            $"FanLinkSync: T={cpuTemp.Value:0}->{cpuTempFiltered:0.0}C " +
-                            $"desired={desiredRpm:0} target={currentTargetRpm:0} " +
-                            $"CPU={cpuActualRpm}(d={cpuLastDuty}%{(writeCpu ? (cpuRes == 1 ? "*" : "!FAIL") : "")}) " +
-                            $"GPU={gpuActualRpm}(d={gpuLastDuty}%{(writeGpu ? (gpuRes == 1 ? "*" : "!FAIL") : "")})");
+                        // When trimming without a target step, limit duty trim to ±1% so calibration
+                        // never causes an audible jump.
+                        int nextCpuDuty = wantedCpuDuty;
+                        if (!targetChanged && cpuLastDuty >= 0 && writeCpu)
+                            nextCpuDuty = cpuLastDuty + Math.Clamp(wantedCpuDuty - cpuLastDuty, -1, 1);
+
+                        int nextGpuDuty = wantedGpuDuty;
+                        if (!targetChanged && gpuLastDuty >= 0 && writeGpu)
+                            nextGpuDuty = gpuLastDuty + Math.Clamp(wantedGpuDuty - gpuLastDuty, -1, 1);
+
+                        int cpuRes = 1, gpuRes = 1;
+                        if (writeCpu && nextCpuDuty != cpuLastDuty)
+                        {
+                            cpuLastDuty = nextCpuDuty;
+                            cpuHoldTicks = 0;
+                            cpuRes = Program.acpi.SetFanCurve(AsusFan.CPU, SafeFlatCurve(nextCpuDuty));
+                        }
+                        else
+                        {
+                            writeCpu = false;
+                        }
+
+                        if (writeGpu && nextGpuDuty != gpuLastDuty)
+                        {
+                            gpuLastDuty = nextGpuDuty;
+                            gpuHoldTicks = 0;
+                            gpuRes = Program.acpi.SetFanCurve(AsusFan.GPU, SafeFlatCurve(nextGpuDuty));
+                        }
+                        else
+                        {
+                            writeGpu = false;
+                        }
+
+                        if (writeCpu || writeGpu)
+                        {
+                            Logger.WriteLine(
+                                $"FanLinkSync: T={cpuTemp.Value:0}->{cpuTempFiltered:0.0}C " +
+                                $"desired={desiredRpm:0} target={currentTargetRpm:0} " +
+                                $"CPU={cpuActualRpm}(d={cpuLastDuty}%{(writeCpu ? (cpuRes == 1 ? "*" : "!FAIL") : "")}) " +
+                                $"GPU={gpuActualRpm}(d={gpuLastDuty}%{(writeGpu ? (gpuRes == 1 ? "*" : "!FAIL") : "")})");
+                        }
                     }
                 }
                 catch { }
