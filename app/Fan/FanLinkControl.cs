@@ -267,12 +267,14 @@ namespace GHelper.Fan
                     }
                     else if (cpuEcOverrideLatched)
                     {
-                        bool cooledDown = cpuTemp.Value < 68 && cpuTempFiltered < 68.5;
+                        // GA401QM Turbo EC floor triggers at ~70C and has ~4C hardware hysteresis
+                        // (real release only occurs once filtered temp drops below ~66C).
+                        bool cooledDown = cpuTemp.Value < 66 && cpuTempFiltered < 66.0;
                         bool rpmDropped = currentTargetRpm > 0 && cpuRpmFiltered > 0 && cpuRpmFiltered < currentTargetRpm - 150;
                         if (cooledDown || rpmDropped)
                         {
                             cpuEcReleaseTicks++;
-                            if (cpuEcReleaseTicks >= 8)
+                            if (cpuEcReleaseTicks >= 10)
                             {
                                 cpuEcOverrideLatched = false;
                                 cpuEcReleaseTicks = 0;
@@ -406,11 +408,14 @@ namespace GHelper.Fan
 
                     // Decide whether to write each fan:
                     // - Always write when invalidated (lastDuty < 0) or when target stepped
-                    // - During a hold plateau, only trim by ±1% if NOT under EC override and FILTERED
-                    //   RPM is persistently off by >= TRIM_DEADBAND_RPM (350 RPM) after >= SETTLE_TICKS (10s).
+                    // - Only allow a ±1% calibration trim when at steady state (not actively ramping),
+                    //   not under EC override, and filtered RPM is persistently off by >= TRIM_DEADBAND_RPM.
+                    bool atSteadyState = Math.Abs(effectiveDesiredRpm - currentTargetRpm) < step;
+
                     bool writeCpu = cpuLastDuty < 0
                         || (targetChanged && wantedCpuDuty != cpuLastDuty)
-                        || (!cpuEcOverride
+                        || (atSteadyState
+                            && !cpuEcOverride
                             && cpuHoldTicks >= SETTLE_TICKS
                             && currentTargetRpm > 0
                             && cpuRpmFiltered > 0
@@ -419,7 +424,8 @@ namespace GHelper.Fan
 
                     bool writeGpu = gpuLastDuty < 0
                         || (targetChanged && wantedGpuDuty != gpuLastDuty)
-                        || (!gpuEcOverride
+                        || (atSteadyState
+                            && !gpuEcOverride
                             && gpuHoldTicks >= SETTLE_TICKS
                             && currentTargetRpm > 0
                             && gpuRpmFiltered > 0
