@@ -32,8 +32,6 @@ namespace GHelper.Fan
         static double cpuRpmFiltered = -1;
         static double gpuRpmFiltered = -1;
         static double currentTargetRpm = -1;
-        static bool cpuEcOverrideLatched;
-        static int cpuEcReleaseTicks;
         static DateTime lastStepUtc = DateTime.MinValue;
 
         static int cpuLastDuty = -1;
@@ -203,8 +201,6 @@ namespace GHelper.Fan
             cpuRpmFiltered = -1;
             gpuRpmFiltered = -1;
             currentTargetRpm = -1;
-            cpuEcOverrideLatched = false;
-            cpuEcReleaseTicks = 0;
             lastStepUtc = DateTime.MinValue;
             cpuLastDuty = -1;
             gpuLastDuty = -1;
@@ -251,42 +247,11 @@ namespace GHelper.Fan
                     else if (gpuLastDuty == 0)
                         gpuRpmFiltered = 0;
 
-                    // Detect EC firmware minimum-speed override with hysteresis latch (e.g. GA401QM
-                    // Turbo mode forces CPU >= ~3400 RPM whenever CPU temp >= 70C regardless of
-                    // low duty). Latching prevents the 3000<->3200 limit cycle when cpuDuty climbs
-                    // up to meet the EC floor, and only releases once CPU cools below 68C for >=8s
-                    // or actual RPM drops below target.
-                    bool cpuExceedsBaseline = cpuLastDuty > 0
+                    // Detect instantaneous EC firmware override ONLY to protect online learning
+                    // from being poisoned when EC forces a fan >450 RPM above its physical curve.
+                    bool cpuEcOverride = cpuLastDuty > 0
                         && cpuRpmFiltered > 0
                         && cpuRpmFiltered > cpuBaseline[cpuLastDuty] + 450;
-
-                    if (cpuExceedsBaseline)
-                    {
-                        cpuEcOverrideLatched = true;
-                        cpuEcReleaseTicks = 0;
-                    }
-                    else if (cpuEcOverrideLatched)
-                    {
-                        // GA401QM Turbo EC floor triggers at ~70C and has ~4C hardware hysteresis
-                        // (real release only occurs once filtered temp drops below ~66C).
-                        bool cooledDown = cpuTemp.Value < 66 && cpuTempFiltered < 66.0;
-                        bool rpmDropped = currentTargetRpm > 0 && cpuRpmFiltered > 0 && cpuRpmFiltered < currentTargetRpm - 150;
-                        if (cooledDown || rpmDropped)
-                        {
-                            cpuEcReleaseTicks++;
-                            if (cpuEcReleaseTicks >= 10)
-                            {
-                                cpuEcOverrideLatched = false;
-                                cpuEcReleaseTicks = 0;
-                            }
-                        }
-                        else
-                        {
-                            cpuEcReleaseTicks = 0;
-                        }
-                    }
-
-                    bool cpuEcOverride = cpuEcOverrideLatched;
 
                     bool gpuEcOverride = gpuLastDuty > 0
                         && gpuRpmFiltered > 0
@@ -327,20 +292,10 @@ namespace GHelper.Fan
                     int holdDown = HoldDownSeconds;
                     DateTime now = DateTime.UtcNow;
 
-                    // If EC firmware is persistently holding CPU above desiredRpm (e.g. Turbo 70C
-                    // floor at ~3400 RPM), raise effective desired RPM to match that floor so:
-                    // (a) GPU ramps up smoothly at StepRpm/HoldUpSeconds to stay in sync with CPU,
-                    // (b) cpuDuty tracks up smoothly too, so when CPU cools below 70C and EC releases
-                    //     the floor, CPU does NOT plunge to 1800 RPM — both fans descend together smoothly!
-                    double effectiveDesiredRpm = desiredRpm;
-                    if (cpuEcOverride && cpuRpmFiltered > effectiveDesiredRpm + step)
-                    {
-                        double ecFloorRpm = Math.Round(cpuRpmFiltered / step) * step;
-                        effectiveDesiredRpm = Math.Max(effectiveDesiredRpm, ecFloorRpm);
-                    }
-
                     // 2. Initialize unified target RPM smoothly from current actual fan speed
                     bool targetChanged = false;
+                    bool wantStepUp = false;
+                    bool wantStepDown = false;
                     if (currentTargetRpm < 0)
                     {
                         if (cpuActualRpm > 0 && gpuActualRpm > 0)
@@ -350,34 +305,43 @@ namespace GHelper.Fan
                         else if (gpuActualRpm > 0)
                             currentTargetRpm = Math.Round(gpuActualRpm / (double)step) * step;
                         else
-                            currentTargetRpm = effectiveDesiredRpm <= 0 ? 0 : Math.Max(MIN_SPIN_RPM, Math.Round(effectiveDesiredRpm / step) * step);
+                            currentTargetRpm = desiredRpm <= 0 ? 0 : Math.Max(MIN_SPIN_RPM, Math.Round(desiredRpm / step) * step);
 
                         lastStepUtc = now;
                         targetChanged = true;
                     }
                     else
                     {
-                        // 3. Step-and-hold slow ramp with full-step hysteresis (>= step) so small
-                        // temperature wiggles cannot oscillate the target back and forth.
-                        double diff = effectiveDesiredRpm - currentTargetRpm;
-                        if (Math.Abs(diff) >= step)
-                        {
-                            bool goingUp = diff > 0;
-                            int requiredHold = goingUp ? holdUp : holdDown;
+                        // 3. Stateless deadband step-and-hold (impossible to deadlock at high RPM):
+                        // - Step UP if curve wants higher (>= +step) OR EC pins CPU > target + 300 RPM.
+                        // - Step DOWN if curve wants lower (<= -step) AND EC is NOT pinning CPU >= target + 180 RPM.
+                        // When EC holds a hardware floor (e.g. 3500 RPM at 70C), target naturally parks
+                        // in the [floor-300, floor-180] deadband without oscillating, and immediately
+                        // steps down from any higher speed (like 4300 -> 3400) as soon as temp drops.
+                        bool curveWantsUp = desiredRpm >= currentTargetRpm + step;
+                        bool ecPinsHigher = cpuRpmFiltered > 0 && cpuRpmFiltered > currentTargetRpm + 300;
+                        bool curveWantsDown = desiredRpm <= currentTargetRpm - step;
+                        bool ecBlocksDown = cpuRpmFiltered > 0 && cpuRpmFiltered >= currentTargetRpm + 180;
 
+                        wantStepUp = curveWantsUp || ecPinsHigher;
+                        wantStepDown = !wantStepUp && curveWantsDown && !ecBlocksDown;
+
+                        if (wantStepUp || wantStepDown)
+                        {
+                            int requiredHold = wantStepUp ? holdUp : holdDown;
                             if ((now - lastStepUtc).TotalSeconds >= requiredHold)
                             {
                                 double nextTarget;
-                                if (goingUp)
+                                if (wantStepUp)
                                 {
-                                    if (currentTargetRpm <= 0 && effectiveDesiredRpm >= MIN_SPIN_RPM)
+                                    if (currentTargetRpm <= 0 && desiredRpm >= MIN_SPIN_RPM)
                                         nextTarget = MIN_SPIN_RPM;
                                     else
                                         nextTarget = currentTargetRpm + step;
                                 }
                                 else
                                 {
-                                    if (effectiveDesiredRpm <= 0 && currentTargetRpm <= MIN_SPIN_RPM)
+                                    if (desiredRpm <= 0 && currentTargetRpm <= MIN_SPIN_RPM)
                                         nextTarget = 0;
                                     else
                                         nextTarget = Math.Max(0, currentTargetRpm - step);
@@ -410,7 +374,7 @@ namespace GHelper.Fan
                     // - Always write when invalidated (lastDuty < 0) or when target stepped
                     // - Only allow a ±1% calibration trim when at steady state (not actively ramping),
                     //   not under EC override, and filtered RPM is persistently off by >= TRIM_DEADBAND_RPM.
-                    bool atSteadyState = Math.Abs(effectiveDesiredRpm - currentTargetRpm) < step;
+                    bool atSteadyState = !wantStepUp && !wantStepDown;
 
                     bool writeCpu = cpuLastDuty < 0
                         || (targetChanged && wantedCpuDuty != cpuLastDuty)
